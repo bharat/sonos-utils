@@ -1,22 +1,22 @@
-#!/usr/bin/python
+#!/usr/bin/env python3
 import os
 import sys
 
 import argparse
-import commands
 import multiprocessing
 import numpy
 import re
 import soco
 import socket
 import time
-import urllib2
+import urllib.error
+import urllib.request
 import xml.etree.ElementTree as ElementTree
 
 
 def zp_request(zp_ip, request):
     url = 'http://%s:1400/%s' % (zp_ip, request)
-    return urllib2.urlopen(url, timeout=5).read()
+    return urllib.request.urlopen(url, timeout=5).read().decode('utf-8')
 
 
 def name(ip):
@@ -56,7 +56,7 @@ def build_fuzzy_rev_arp():
     """
     rev_arp_table = {}
     if os.path.exists('/proc/net/arp'):
-        for line in open('/proc/net/arp').read().splitlines():
+        for line in open('/proc/net/arp', 'r').read().splitlines():
             fields = line.split()
             if ':' in fields[3]:
                 for fuzzy_mac in fuzz(fields[3].upper()):
@@ -90,24 +90,24 @@ def get_network_data(zp_ip):
 
             # Parse the last line of the network receive stats
             tree = ElementTree.fromstring(response)
-            cols = re.split('\s+', tree[0].text.split("\n")[-3])
+            cols = re.split(r'\s+', tree[0].text.split("\n")[-3])
             data['beacons'] = cols[5]
             data['drops'] = cols[-3]
             data['prr'] = cols[-4]
         else:
             data['network'] = 'Wired'
             data['channel'] = ''
-    except urllib2.URLError as e:
+    except urllib.error.URLError as e:
         # Network errors result in '?' values which should be red flag enough
         pass
 
     try:
         for line in zp_request(zp_ip, 'status/dmesg').split('\n'):
-            match = re.match('.* sta RSSI avg=(\d+), TX rate now (\w+).*', line)
+            match = re.match(r'.* sta RSSI avg=(\d+), TX rate now (\w+).*', line)
             if match:
                 (data['rssi'], data['tx']) = match.group(1, 2)
                 break
-    except urllib2.URLError as e:
+    except urllib.error.URLError as e:
         # Network errors result in '?' values which should be red flag enough
         pass
 
@@ -116,12 +116,13 @@ def get_network_data(zp_ip):
         tree = ElementTree.fromstring(response)
         chsnk = tree.find('./PerformanceCounters/Counter[@name="CHSNK Fill Level"]')
 
-        chsnk_ints = [int(x) for x in chsnk.text.split('\n')[2].split()[1:]][0:11]
-        chsnk_sum = numpy.sum(chsnk_ints)
-        if chsnk_sum:
-            chsnk_score = numpy.dot(chsnk_ints, range(1, 12)) / float(chsnk_sum*11)
-            data['chsnk_score'] = '%6.3f' % chsnk_score
-    except urllib2.URLError as e:
+        if chsnk is not None and chsnk.text:
+            chsnk_ints = [int(x) for x in chsnk.text.split('\n')[2].split()[1:]][0:11]
+            chsnk_sum = numpy.sum(chsnk_ints)
+            if chsnk_sum:
+                chsnk_score = numpy.dot(chsnk_ints, range(1, 12)) / float(chsnk_sum*11)
+                data['chsnk_score'] = '%6.3f' % chsnk_score
+    except urllib.error.URLError as e:
         # Network errors result in '?' values which should be red flag enough
         pass
 
@@ -133,11 +134,13 @@ def get_wifi_scan(zp_ip):
     try:
         response = zp_request(zp_ip, 'status/scanresults')
         tree = ElementTree.fromstring(response)
-        for line in tree.find('./Command').text.split('\n'):
-            if ': chan:' in line:
-                data.append(line)
+        command = tree.find('./Command')
+        if command is not None and command.text:
+            for line in command.text.split('\n'):
+                if ': chan:' in line:
+                    data.append(line)
 
-    except urllib2.URLError as e:
+    except urllib.error.URLError as e:
         # Network errors result in '?' values which should be red flag enough
         pass
 
@@ -149,11 +152,13 @@ def get_wifi_blacklist(zp_ip):
     try:
         response = zp_request(zp_ip, 'status/dmesg')
         tree = ElementTree.fromstring(response)
-        for line in tree.find('./Command').text.split('\n'):
-            if 'blacklisted' in line:
-                data.append(line)
+        command = tree.find('./Command')
+        if command is not None and command.text:
+            for line in command.text.split('\n'):
+                if 'blacklisted' in line:
+                    data.append(line)
 
-    except urllib2.URLError as e:
+    except urllib.error.URLError as e:
         # Network errors result in '?' values which should be red flag enough
         pass
 
@@ -169,16 +174,27 @@ def zp_print(zp, fmt, net_data, level):
 
     state = ''
     if zp.is_visible and level == 0:
-        state = zp.get_current_transport_info()['current_transport_state']
+        try:
+            state = zp.get_current_transport_info()['current_transport_state']
+        except Exception:
+            pass
 
-    print fmt % (
+    # Safely access dictionary values with default empty strings
+    network = net_data[zp].get('network', '')
+    channel = net_data[zp].get('channel', '')
+    rssi = net_data[zp].get('rssi', '')
+    beacons = net_data[zp].get('beacons', '')
+    drops = net_data[zp].get('drops', '')
+    chsnk_score = net_data[zp].get('chsnk_score', '')
+
+    print(fmt % (
         padding + zp_name(zp),
-        '%s (%s)' % (net_data[zp]['network'], net_data[zp]['channel']),
+        '%s (%s)' % (network, channel),
         state,
-        net_data[zp]['rssi'],
-        net_data[zp]['beacons'],
-        net_data[zp]['drops'],
-        net_data[zp]['chsnk_score'])
+        rssi,
+        beacons,
+        drops,
+        chsnk_score))
 
     if level == 0:
         for grouped_zp in sorted(zp.group, key=lambda x: zp_name(x)):
@@ -201,12 +217,12 @@ def map_network(zps, args):
     # Gather up all net data in parallel. We can't pass ZonePlayer objects
     # across the process boundary so deal in IPs
     net_data = {}
-    p = multiprocessing.Pool(len(zps))
-    zp_ips = [x.ip_address for x in zps]
-    for (zp, nd) in zip(zps, p.map(get_network_data, zp_ips)):
-        net_data[zp] = nd
+    with multiprocessing.Pool(len(zps)) as p:
+        zp_ips = [x.ip_address for x in zps]
+        for (zp, nd) in zip(zps, p.map(get_network_data, zp_ips)):
+            net_data[zp] = nd
 
-    print fmt % ('Sonos', 'Network', 'State', 'RSSI', 'B#', 'Drops', 'CHSNK')
+    print(fmt % ('Sonos', 'Network', 'State', 'RSSI', 'B#', 'Drops', 'CHSNK'))
     for zp in zps:
         if zp.is_coordinator:
             zp_print(zp, fmt, net_data, 0)
@@ -218,23 +234,22 @@ def wifi_status(zps, args):
     # Gather up all scan data in parallel. We can't pass ZonePlayer objects
     # across the process boundary so deal in IPs
     scan_data = {}
-    p = multiprocessing.Pool(len(zps))
     zp_ips = [x.ip_address for x in zps]
-    for (zp, result) in zip(zps, p.map(get_wifi_scan, zp_ips)):
-        scan_data[zp] = result
+    with multiprocessing.Pool(len(zps)) as p:
+        for (zp, result) in zip(zps, p.map(get_wifi_scan, zp_ips)):
+            scan_data[zp] = result
 
     net_data = {}
-    p = multiprocessing.Pool(len(zps))
-    zp_ips = [x.ip_address for x in zps]
-    for (zp, nd) in zip(zps, p.map(get_network_data, zp_ips)):
-        net_data[zp] = nd
+    with multiprocessing.Pool(len(zps)) as p:
+        for (zp, nd) in zip(zps, p.map(get_network_data, zp_ips)):
+            net_data[zp] = nd
 
     for zp in zps:
         current_ap = net_data[zp]['network']
-        print 'Sonos: %s (connected to %s)' % (zp_name(zp), current_ap)
+        print('Sonos: %s (connected to %s)' % (zp_name(zp), current_ap))
         sorted_by_rssi = sorted(
             [x for x in scan_data[zp] if 'rssi: ' in x],
-            key=lambda l: int(re.search('rssi:\s*(\d+)', l).group(1)),
+            key=lambda l: int(re.search(r'rssi:\s*(\d+)', l).group(1)),
             reverse=True)
         if sorted_by_rssi:
             filtered = [x for x in sorted_by_rssi if args.filter in x]
@@ -242,18 +257,18 @@ def wifi_status(zps, args):
 
             if filtered:
                 for line in filtered:
-                    for (mac, name) in rev_arp.iteritems():
+                    for (mac, name) in rev_arp.items():
                         mac = mac.lower()   # scan results have lower case MAC
                         line = line.replace(mac, '%20.20s' % name)
                     renamed.append(line)
-                print '\n'.join(renamed)
+                print('\n'.join(renamed))
 
-                best_ap = re.search('(\S+): ', renamed[0]).group(1)
+                best_ap = re.search(r'(\S+): ', renamed[0]).group(1)
                 if current_ap != best_ap:
-                    print '******** NOT OPTIMAL: change access point from [%s] to [%s]' % (
-                        current_ap, best_ap)
+                    print('******** NOT OPTIMAL: change access point from [%s] to [%s]' % (
+                        current_ap, best_ap))
 
-        print '\n'
+        print('\n')
 
 
 def wifi_blacklist(zps, args):
@@ -262,48 +277,52 @@ def wifi_blacklist(zps, args):
     # Gather up all scan data in parallel. We can't pass ZonePlayer objects
     # across the process boundary so deal in IPs
     scan_data = {}
-    p = multiprocessing.Pool(len(zps))
     zp_ips = [x.ip_address for x in zps]
-    for (zp, result) in zip(zps, p.map(get_wifi_blacklist, zp_ips)):
-        scan_data[zp] = result
+    with multiprocessing.Pool(len(zps)) as p:
+        for (zp, result) in zip(zps, p.map(get_wifi_blacklist, zp_ips)):
+            scan_data[zp] = result
 
     for zp in zps:
-        print 'Sonos: %s' % zp_name(zp)
+        print('Sonos: %s' % zp_name(zp))
         for line in scan_data[zp]:
-            for (mac, name) in rev_arp.iteritems():
+            for (mac, name) in rev_arp.items():
                 mac = mac.lower()   # dmesg results have mac in lower case
                 line = line.replace(mac, '%20.20s' % name)
-            print line
-        print
+            print(line)
+        print()
 
 
 def reboot_network(zps, args):
-    print "REBOOTING THESE SONOS IN 5 SECONDS!\n\t%s\nHit ^C to abort" % \
-        "\n\t".join([zp_name(x) for x in zps])
+    print("REBOOTING THESE SONOS IN 5 SECONDS!\n\t%s\nHit ^C to abort" % \
+        "\n\t".join([zp_name(x) for x in zps]))
     time.sleep(5)
 
     for zp in zps:
         try:
             response = zp_request(zp.ip_address, 'reboot')
-            print response
-        except urllib2.URLError as e:
-            print e
+            print(response)
+        except urllib.error.URLError as e:
+            print(e)
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser()
-    subparsers = parser.add_subparsers(dest='cmd')
-    parser_map = subparsers.add_parser('map')
-    parser_reboot = subparsers.add_parser('reboot')
-    parser_wifi_status = subparsers.add_parser('wifi-status')
+    parser = argparse.ArgumentParser(description='Sonos network management and diagnostic tools')
+    subparsers = parser.add_subparsers(dest='cmd', help='Command to execute')
+
+    # Make command argument required
+    subparsers.required = True
+
+    parser_map = subparsers.add_parser('map', help='Show Sonos network map and diagnostics')
+    parser_reboot = subparsers.add_parser('reboot', help='Reboot all Sonos devices')
+    parser_wifi_status = subparsers.add_parser('wifi-status', help='Show WiFi status for each Sonos')
     parser_wifi_status.add_argument('--filter', metavar='filter', nargs='?', default='', help='Wifi SSID filter')
-    parser_wifi_blacklist = subparsers.add_parser('wifi-blacklist')
+    parser_wifi_blacklist = subparsers.add_parser('wifi-blacklist', help='Show WiFi blacklist info')
 
     args = parser.parse_args()
 
     zps = all_zps_sorted()
     if not zps:
-        print 'No Sonos devices detected'
+        print('No Sonos devices detected')
         sys.exit(1)
 
     cmd_exec = {
@@ -311,7 +330,9 @@ def main(argv=None):
         'wifi-status': wifi_status,
         'wifi-blacklist': wifi_blacklist,
         'reboot': reboot_network,
-        }
+    }
+
+    # Execute the selected command
     cmd_exec[args.cmd](zps, args)
 
 

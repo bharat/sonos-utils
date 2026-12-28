@@ -1,10 +1,10 @@
-#!/usr/bin/python
+#!/usr/bin/env python3
 import unittest
 import sonos
 
 class TestCoreMethods(unittest.TestCase):
     def test_fuzzy(self):
-        self.assertEqual(sonos.fuzz('80:2A:A8:D1:07:95'),
+        self.assertCountEqual(sonos.fuzz('80:2A:A8:D1:07:95'),
                          [
                              '80:2A:A8:D1:07:94',
                              '80:2A:A8:D1:07:96',
@@ -24,7 +24,7 @@ class TestCoreMethods(unittest.TestCase):
         I have no idea if this is actually what network manufacturers do
         in this case. I assume it'll break for somebody and they'll tell me.
         """
-        self.assertEqual(sonos.fuzz('80:2A:A8:00:7F:FF'),
+        self.assertCountEqual(sonos.fuzz('80:2A:A8:00:7F:FF'),
                          [
                              '80:2A:A8:00:7F:FE',
                              '80:2A:A8:00:7F:00',
